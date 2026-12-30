@@ -249,7 +249,78 @@ describe('getSpawnedTask', () => {
     await expect(taskPromise).resolves.toEqual()
   })
 
-  it('should also kill child processes of killed spawn processes', async ({ expect }) => {
+  it('still terminates an active Windows task on abort', async ({ expect }) => {
+    const platform = process.platform
+    const abortController = new AbortController()
+    const output = Promise.withResolvers()
+    const child = {
+      pid: 1234,
+      exitCode: null,
+      signalCode: null,
+      kill: vi.fn((signal) => {
+        child.signalCode = signal
+      }),
+    }
+
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      vi.mocked(exec).mockReturnValueOnce({
+        process: child,
+        async *[Symbol.asyncIterator]() {
+          await output.promise
+          yield 'test'
+        },
+      })
+
+      const task = getSpawnedTask({ ...defaultOpts, abortController, command: 'node active' })
+      const result = task()
+
+      abortController.abort('SIGKILL')
+      output.resolve()
+
+      await expect(result).rejects.toThrow('node active [SIGKILL]')
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      expect(killSubProcesses).toHaveBeenCalledExactlyOnceWith(child.pid)
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform })
+    }
+  })
+
+  it('should not terminate completed Windows tasks after another task fails', async ({
+    expect,
+  }) => {
+    const platform = process.platform
+    const abortController = new AbortController()
+    const completed = { pid: 1234, exitCode: 0, kill: vi.fn() }
+    const failed = { pid: 5678, exitCode: 1, kill: vi.fn() }
+
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    try {
+      for (const child of [completed, failed]) {
+        vi.mocked(exec).mockReturnValueOnce({
+          exitCode: child.exitCode,
+          process: child,
+          async *[Symbol.asyncIterator]() {
+            yield 'test'
+          },
+        })
+      }
+
+      const success = getSpawnedTask({ ...defaultOpts, abortController, command: 'node success' })
+      const failure = getSpawnedTask({ ...defaultOpts, abortController, command: 'node failure' })
+
+      await expect(success()).resolves.toBeUndefined()
+      await expect(failure()).rejects.toThrow('node failure [FAILED]')
+
+      expect(completed.kill).not.toHaveBeenCalled()
+      expect(failed.kill).not.toHaveBeenCalled()
+      expect(killSubProcesses).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform })
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('kills Unix descendants', async ({ expect }) => {
     expect.assertions(2)
 
     vi.mocked(exec).mockReturnValueOnce({
